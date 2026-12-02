@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站合集下载助手 (兼容多重列表)
 // @namespace    http://tampermonkey.net/
-// @version      7.0
-// @description  顶部控制面板，手动开始/停止，自动连续下载+跳转，Shadow DOM穿透
+// @version      7.1
+// @description  可拖动和折叠的控制面板，手动开始/停止，自动连续下载+跳转
 // @author       You
 // @match        https://www.bilibili.com/video/*
 // @grant        none
@@ -15,15 +15,21 @@
     const CONFIG = {
         checkInterval: 1000,   // 检查频率
         waitAfterFinish: 3000, // 下载完成后的基础等待时间
-        jitter: 3000           // 随机抖动时间 (0-3秒)
+        jitter: 3000,          // 随机抖动时间 (0-3秒)
+        settleTime: 2000,      // 切集后等待页面和插件更新
+        responseTimeout: 10000,
+        navigationTimeout: 15000,
+        logInterval: 30000
     };
     // ==============================================
 
     // --- 全局状态变量 ---
-    let isRunning = false;     // 总开关：是否正在运行自动化
-    let currentUrl = window.location.href;
-    let hasClicked = false;    // 当前集是否已点击下载
-    let isVideoFinished = false; // 当前集流程是否结束
+    const mergeSelector = 'a[merge="on"]';
+    const listSelector = '.video-pod__list .simple-base-item:not(.head)';
+    let isRunning = false;
+    let part = null;
+    let navigation = null;
+    let nextStatusLog = 0;
 
     // ================= 🎨 UI 构建区域 (顶部悬浮窗) =================
     const panel = document.createElement('div');
@@ -32,6 +38,8 @@
         top: 80px; /* 避开B站顶部导航栏 */
         right: 20px;
         width: 300px;
+        max-width: calc(100vw - 16px);
+        box-sizing: border-box;
         background: rgba(30, 30, 30, 0.95);
         color: #fff;
         border: 1px solid #444;
@@ -45,17 +53,18 @@
 
     // 1. 标题栏 + 按钮
     const header = document.createElement('div');
-    header.style.cssText = "padding: 10px; border-bottom: 1px solid #444; display: flex; justify-content: space-between; align-items: center;";
+    header.style.cssText = "padding: 8px; display: flex; gap: 6px; justify-content: space-between; align-items: center; cursor: move; touch-action: none; user-select: none;";
 
     const title = document.createElement('span');
-    title.innerText = "📥 下载助手 V6.0";
+    title.innerText = "📥 下载助手";
     title.style.fontWeight = "bold";
     title.style.color = "#00A1D6";
 
     const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
     toggleBtn.innerText = "▶ 开始自动化";
     toggleBtn.style.cssText = `
-        padding: 5px 12px;
+        padding: 5px 8px;
         border: none;
         border-radius: 4px;
         background: #4CAF50; /* 绿色 */
@@ -63,6 +72,12 @@
         cursor: pointer;
         font-weight: bold;
     `;
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.type = 'button';
+    collapseBtn.style.cssText = "padding: 4px 6px; cursor: pointer;";
+    let collapsed = false;
+    let drag = null;
 
     // 2. 日志列表区域
     const logContainer = document.createElement('div');
@@ -78,9 +93,58 @@
     // 组装 UI
     header.appendChild(title);
     header.appendChild(toggleBtn);
+    header.appendChild(collapseBtn);
     panel.appendChild(header);
     panel.appendChild(logContainer);
     document.body.appendChild(panel);
+
+    function movePanel(x, y) {
+        const { width, height } = panel.getBoundingClientRect();
+        panel.style.right = 'auto';
+        panel.style.left = `${Math.max(0, Math.min(x, document.documentElement.clientWidth - width))}px`;
+        panel.style.top = `${Math.max(0, Math.min(y, document.documentElement.clientHeight - height))}px`;
+    }
+
+    function keepPanelInView() {
+        const { left, top } = panel.getBoundingClientRect();
+        movePanel(left, top);
+    }
+
+    function renderPanel() {
+        title.innerText = collapsed
+            ? (isRunning ? '📥 下载助手 · 运行中' : '📥 下载助手')
+            : '📥 下载助手 V7.1';
+        toggleBtn.style.display = collapsed ? 'none' : '';
+        logContainer.style.display = collapsed ? 'none' : '';
+        panel.style.width = collapsed ? 'max-content' : '300px';
+        collapseBtn.innerText = collapsed ? '展开' : '折叠';
+        collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+    }
+
+    collapseBtn.onclick = () => {
+        collapsed = !collapsed;
+        renderPanel();
+        keepPanelInView();
+    };
+    header.addEventListener('pointerdown', event => {
+        if (drag || !event.isPrimary || event.button !== 0 || event.target.closest('button')) return;
+        const { left, top } = panel.getBoundingClientRect();
+        drag = { id: event.pointerId, x: event.clientX - left, y: event.clientY - top };
+        header.setPointerCapture(drag.id);
+    });
+    window.addEventListener('pointermove', event => {
+        if (drag?.id === event.pointerId) movePanel(event.clientX - drag.x, event.clientY - drag.y);
+    });
+    function endDrag(event) {
+        if (drag?.id === event.pointerId) drag = null;
+    }
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    header.addEventListener('lostpointercapture', endDrag);
+    window.addEventListener('blur', () => { drag = null; });
+    window.addEventListener('resize', keepPanelInView);
+    renderPanel();
+    keepPanelInView();
 
     // ================= 📝 辅助函数 =================
 
@@ -90,7 +154,7 @@
         const p = document.createElement('div');
         p.style.marginBottom = "4px";
         p.style.color = color;
-        p.innerHTML = `<span style="opacity:0.6">[${time}]</span> ${msg}`;
+        p.textContent = `[${time}] ${msg}`;
 
         logContainer.appendChild(p);
         // 自动滚动到底部
@@ -98,143 +162,177 @@
         console.log(`[下载助手] ${msg}`);
     }
 
-    // Shadow DOM 穿透获取元素
-    function getPluginElement(selector) {
-        const host = document.getElementById('bilibili-helper-host');
-        if (!host || !host.shadowRoot) return null;
-        return host.shadowRoot.querySelector(selector);
+    function getPluginRoot() {
+        return document.getElementById('bilibili-helper-host')?.shadowRoot;
     }
 
-    // 切换运行状态
-    toggleBtn.onclick = function() {
-        isRunning = !isRunning;
-        if (isRunning) {
-            toggleBtn.innerText = "⏹ 停止运行";
-            toggleBtn.style.background = "#F44336"; // 红色
-            addLog("🚀 自动化脚本已启动", "#00FF00");
-            // 重置当前状态，确保立即开始检测
-            currentUrl = window.location.href;
-            hasClicked = false;
-            isVideoFinished = false;
-        } else {
-            toggleBtn.innerText = "▶ 开始自动化";
-            toggleBtn.style.background = "#4CAF50"; // 绿色
-            addLog("🛑 脚本已暂停", "orange");
-        }
+    function isReady(button) {
+        return !button.classList.contains('disabled') && button.getAttribute('aria-disabled') !== 'true';
+    }
+
+    function setRunning(running) {
+        isRunning = running;
+        toggleBtn.innerText = running ? '⏹ 停止运行' : '▶ 开始自动化';
+        toggleBtn.style.background = running ? '#F44336' : '#4CAF50';
+        nextStatusLog = 0;
+        renderPanel();
+        keepPanelInView();
+    }
+
+    toggleBtn.onclick = () => {
+        setRunning(!isRunning);
+        addLog(isRunning ? '🚀 自动化脚本已启动' : '🛑 脚本已暂停', isRunning ? '#00FF00' : 'orange');
     };
 
-    // ================= 🔄 核心逻辑循环 =================
+    function logWaiting(message, now) {
+        if (now < nextStatusLog) return;
+        addLog(message, 'orange');
+        nextStatusLog = now + CONFIG.logInterval;
+    }
 
-    const timer = setInterval(() => {
-        // 如果未开启，不执行任何操作
-        if (!isRunning) return;
-
-        // 1. SPA 跳转检测 (URL 变化)
-        if (window.location.href !== currentUrl) {
-            addLog("🔄 检测到页面跳转(切集)", "cyan");
-            currentUrl = window.location.href;
-            hasClicked = false;
-            isVideoFinished = false;
-            addLog("⏳ 等待页面加载...", "gray");
-            return; // 跳过本次循环
+    function readProgress() {
+        const node = getPluginRoot()?.querySelector('ul.progress');
+        const completed = new Map();
+        for (const row of node?.childNodes ?? []) {
+            const text = row.textContent.trim();
+            if (text.includes('已完成')) completed.set(row, text);
         }
+        return { text: node?.textContent.trim() ?? '', completed };
+    }
 
-        // 如果本集已完成，跳过
-        if (isVideoFinished) return;
+    function readPage() {
+        const url = new URL(window.location.href);
+        const items = Array.from(document.querySelectorAll(listSelector));
+        return {
+            key: `${url.pathname.replace(/\/$/, '')}?p=${url.searchParams.get('p') || '1'}`,
+            items,
+            index: items.findIndex(item => item.classList.contains('active'))
+        };
+    }
 
-        // 2. 环境检查
-        const listContainer = document.querySelector('.video-pod__list');
-        if (!listContainer) {
-            // 某些时候加载慢，给个提示但不报错
-            // addLog("等待播放列表...", "gray");
-            return;
+    function syncPart(page, now) {
+        if (navigation) {
+            // 等列表真正切集，不拿新 URL 配旧高亮项发起下载。
+            if (page.index < 0 || page.index === navigation.from) return false;
+            navigation = null;
         }
+        if (page.index < 0) return false;
+        if (part?.key !== page.key || part.index !== page.index) {
+            if (part && isRunning) addLog('🔄 检测到切集，等待页面和插件更新…', 'cyan');
+            part = {
+                key: page.key,
+                index: page.index,
+                readyAt: part ? now + CONFIG.settleTime : now,
+                attempts: 0,
+                clickedAt: null,
+                progress: null,
+                started: false,
+                advanceAt: null
+            };
+            nextStatusLog = 0;
+        }
+        return true;
+    }
 
-        // 3. 检查下载状态 (穿透 Shadow DOM)
-        const progressUl = getPluginElement('ul.progress');
-        // 只有当明确看到"已完成"时才算结束
-        if (progressUl && progressUl.innerText.includes('已完成')) {
-            isVideoFinished = true; // 锁定当前集状态
+    function recordClick(now) {
+        part.progress = readProgress();
+        part.clickedAt = now;
+        nextStatusLog = 0;
+    }
 
+    // 在插件处理手动点击之前留存本 P 的进度基线。
+    document.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        const root = getPluginRoot();
+        const button = event.composedPath().find(node => node.matches?.(mergeSelector) && node.getRootNode() === root);
+        if (!button || !isReady(button)) return;
+        const now = Date.now();
+        if (!syncPart(readPage(), now) || part.started || part.advanceAt !== null) return;
+        recordClick(now);
+        part.attempts = 2; // 手动补点后只监控，不再替用户补点。
+        addLog('🖱️ 检测到手动点击“合并下载”，等待本 P 进度', '#ADFF2F');
+    }, true);
+
+    function updateProgress(now) {
+        if (part.clickedAt === null || part.advanceAt !== null) return;
+        const progress = readProgress();
+        const previous = part.progress;
+        part.progress = progress;
+
+        // 上一 P 的完成行可能仍在列表里；只接受点击后新增或更新的完成行。
+        const completed = Array.from(progress.completed).some(([row, text]) => previous.completed.get(row) !== text);
+        if (completed) {
             const delay = CONFIG.waitAfterFinish + Math.floor(Math.random() * CONFIG.jitter);
-            addLog(`✅ 本集下载完成！等待 ${(delay/1000).toFixed(1)} 秒...`, "#00FFFF");
+            part.advanceAt = now + delay;
+            addLog(`✅ 本 P 下载完成！等待 ${(delay / 1000).toFixed(1)} 秒…`, '#00FFFF');
+        } else if (progress.text && progress.text !== previous.text) {
+            part.started = true;
+        }
+    }
 
-            setTimeout(() => {
-                jumpToNext();
-            }, delay);
+    // ================= 🔄 核心逻辑循环 =================
+    setInterval(() => {
+        if (!isRunning && !part) return;
+        const now = Date.now();
+        const page = readPage();
+
+        if (!syncPart(page, now)) {
+            if (!isRunning) return;
+            if (navigation && now >= navigation.deadline) {
+                navigation = null;
+                setRunning(false);
+                addLog('❌ 切集超时。请手动切到下一 P，再点“开始自动化”。', 'red');
+            } else if (!navigation) {
+                logWaiting('⏳ 等待播放列表和当前高亮项…', now);
+            }
             return;
         }
 
-        // 4. 执行点击下载
-        if (!hasClicked) {
-            const downloadBtn = getPluginElement('a[merge="on"]');
-
-            if (downloadBtn) {
-                if (downloadBtn.classList.contains('disabled')) {
-                    // 按钮是灰色的，说明插件还在解析
-                    // addLog("等待插件解析...", "gray");
-                    return;
-                }
-
-                addLog("🖱️ 点击“合并下载”按钮", "#ADFF2F");
-                downloadBtn.click();
-                hasClicked = true;
-            } else {
-                const host = document.getElementById('bilibili-helper-host');
-                if (!host) {
-                    // addLog("等待下载插件加载...", "gray");
-                }
-            }
+        updateProgress(now);
+        if (!isRunning || now < part.readyAt) return;
+        if (part.advanceAt !== null) {
+            if (now >= part.advanceAt) jumpToNext(page, now);
+            return;
         }
 
+        if (part.started) {
+            logWaiting('⏳ 插件进度已更新，等待显示本 P 的“已完成”…', now);
+            return;
+        }
+
+        if (part.clickedAt !== null && now - part.clickedAt < CONFIG.responseTimeout) return;
+        if (part.attempts >= 2) {
+            logWaiting('⚠️ 未看到新的下载进度。请检查插件面板，可手动点击“合并下载”；脚本会继续监控。', now);
+            return;
+        }
+        const button = Array.from(getPluginRoot()?.querySelectorAll(mergeSelector) ?? []).find(isReady);
+        if (!button) {
+            logWaiting('⏳ 等待插件的“合并下载”按钮可用…', now);
+            return;
+        }
+
+        addLog(part.attempts ? '🖱️ 未看到进度，重试一次“合并下载”' : '🖱️ 点击“合并下载”', '#ADFF2F');
+        part.attempts++;
+        recordClick(now);
+        button.click();
     }, CONFIG.checkInterval);
 
     // ================= ⏭️ 跳转逻辑 =================
-    function jumpToNext() {
-        if (!isRunning) return;
-
-        addLog("🚀 正在寻找下一集...", "white");
-
-        const listContainer = document.querySelector('.video-pod__list');
-        if (!listContainer) {
-            addLog("❌ 错误：找不到播放列表容器", "red");
-            return;
-        }
-
-        // 🌟 核心优化：降维拍平
-        // 抓取列表内所有的真实视频条目，排除掉多层列表的折叠头部(.head)
-        const allItems = Array.from(listContainer.querySelectorAll('.simple-base-item:not(.head)'));
-
-        // 寻找当前拥有 active 状态的索引
-        const currentIndex = allItems.findIndex(item => item.classList.contains('active'));
-
-        if (currentIndex === -1) {
-            addLog("❌ 错误：在列表中未找到当前高亮的 active 视频", "red");
-            return;
-        }
-
-        // 判断是否还有下一个视频
-        if (currentIndex + 1 < allItems.length) {
-            const nextItem = allItems[currentIndex + 1];
-
-            // 提取干净的标题文本用于日志显示
+    function jumpToNext(page, now) {
+        const nextItem = page.items[page.index + 1];
+        if (nextItem) {
             const titleTxtNode = nextItem.querySelector('.title-txt') || nextItem;
-            const titleText = titleTxtNode.innerText.trim() || "下一集";
+            const titleText = titleTxtNode.textContent.trim() || '下一集';
 
-            addLog(`⏭️ 跳转中: ${titleText}`, "#00A1D6");
-
-            // B站的点击事件通常绑定在 .title 上
-            const clickTarget = nextItem.querySelector('.title') || nextItem;
-
-            // 原生 JS 触发点击，不受 CSS 隐藏（多层列表折叠）的限制
-            clickTarget.click();
-
+            addLog(`⏭️ 跳转中: ${titleText}`, '#00A1D6');
+            navigation = { from: page.index, deadline: now + CONFIG.navigationTimeout };
+            (nextItem.querySelector('.title') || nextItem).click();
         } else {
-            addLog("🏁 列表播放结束，脚本自动停止。", "red");
-            isRunning = false;
-            toggleBtn.innerText = "▶ 任务完成";
-            toggleBtn.style.background = "#999";
-            alert("合集所有视频已处理完毕！");
+            addLog('🏁 列表播放结束，脚本自动停止。', '#00FF00');
+            setRunning(false);
+            part = null;
+            toggleBtn.innerText = '▶ 任务完成';
+            alert('合集所有视频已处理完毕！');
         }
     }
 })();
